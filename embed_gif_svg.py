@@ -1,94 +1,93 @@
 import base64
 import os
-import cv2
-import numpy as np
-from PIL import Image, ImageSequence
+
+
+DARK_BG = b"\x16\x1b\x22"   # #161b22 (dark card background)
+LIGHT_BG = b"\xff\xff\xff"  # #ffffff (light card background)
+
+
+def _replace_palette_color(data: bytearray, offset: int, count: int, src: bytes, dst: bytes) -> int:
+    """Replace exact RGB entries in a GIF color table and return replacement count."""
+    replaced = 0
+    for i in range(count):
+        pos = offset + i * 3
+        if bytes(data[pos:pos + 3]) == src:
+            data[pos:pos + 3] = dst
+            replaced += 1
+    return replaced
+
+
+def recolor_gif_background(gif_bytes: bytes, src: bytes = DARK_BG, dst: bytes = LIGHT_BG) -> bytes:
+    """Swap exact background palette entries in a GIF's GCT and all frame LCTs."""
+    if gif_bytes[:6] not in (b"GIF87a", b"GIF89a"):
+        raise ValueError("Input is not a valid GIF file")
+
+    data = bytearray(gif_bytes)
+    packed = data[10]
+    pos = 13
+    replaced = 0
+
+    if packed & 0x80:
+        gct_size = 2 ** ((packed & 0x07) + 1)
+        replaced += _replace_palette_color(data, pos, gct_size, src, dst)
+        pos += 3 * gct_size
+
+    while pos < len(data):
+        block = data[pos]
+        if block == 0x21:  # Extension block
+            pos += 2
+            while pos < len(data):
+                sub_len = data[pos]
+                pos += 1
+                if sub_len == 0:
+                    break
+                pos += sub_len
+        elif block == 0x2C:  # Image Descriptor
+            img_packed = data[pos + 9]
+            pos += 10
+            if img_packed & 0x80:
+                lct_size = 2 ** ((img_packed & 0x07) + 1)
+                replaced += _replace_palette_color(data, pos, lct_size, src, dst)
+                pos += 3 * lct_size
+            pos += 1  # LZW minimum code size
+            while pos < len(data):
+                sub_len = data[pos]
+                pos += 1
+                if sub_len == 0:
+                    break
+                pos += sub_len
+        elif block == 0x3B:  # Trailer
+            break
+        else:
+            raise ValueError(f"Unexpected GIF block 0x{block:02x} at byte {pos}")
+
+    if replaced == 0:
+        raise ValueError(f"Background color {src.hex()} not found in GIF color tables")
+
+    return bytes(data)
+
 
 def build_svg_cards():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     gif_path = os.path.join(script_dir, "coding_sticker.gif")
-    
-    # 1. Dark Mode: original GIF with dark background (unchanged)
+
+    # 1. Dark Mode: 5-frame pixel-art animated GIF blended to #161b22 card background
     with open(gif_path, "rb") as f:
         dark_gif_bytes = f.read()
     dark_b64 = base64.b64encode(dark_gif_bytes).decode("utf-8")
     dark_data_uri = f"data:image/gif;base64,{dark_b64}"
-    
-    # 2. Light Mode: 5-frame animated GIF with pure white background outside
-    # Solid silhouette preserving full monitor rectangle, desk, chair, and internal details.
-    # ONLY removes the small vertical gap between the person's face and the monitor (Y: 240..460, X: 374..413).
-    orig_gif = Image.open(gif_path)
-    bg = np.array([34, 27, 22], dtype=np.uint8) # BGR for OpenCV
-    
-    combined_mask = np.zeros((orig_gif.height, orig_gif.width), dtype=np.uint8)
-    frames_bgr = []
-    
-    for frame in ImageSequence.Iterator(orig_gif):
-        rgb_arr = np.array(frame.convert("RGB"))
-        bgr_arr = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
-        frames_bgr.append(bgr_arr)
-        
-        diff = np.abs(bgr_arr.astype(int) - bg.astype(int))
-        mask = np.any(diff > 5, axis=2).astype(np.uint8) * 255
-        combined_mask = cv2.bitwise_or(combined_mask, mask)
-    
-    h, w = combined_mask.shape
-    h_idx = np.arange(h)[:, None]
-    w_idx = np.arange(w)[None, :]
-    
-    # Solid silhouette preserving full monitor rectangle, desk, chair, and internal details
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
-    closed = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, kernel)
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    silhouette = np.zeros_like(combined_mask)
-    for cnt in contours:
-        if cv2.contourArea(cnt) > 500:
-            cv2.drawContours(silhouette, [cnt], -1, 255, -1)
 
-    kernel_smooth = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    silhouette = cv2.morphologyEx(silhouette, cv2.MORPH_CLOSE, kernel_smooth)
-
-    # SURGICAL PIXEL-PERFECT AIR REMOVAL:
-    # A. Face gap (X: 394..413, Y: 240..425) - Right eye is X <= 393, monitor starts at X=413!
-    gap_face = (combined_mask == 0) & (w_idx >= 394) & (w_idx < 413) & (h_idx >= 240) & (h_idx <= 425)
-    silhouette[gap_face] = 0
-
-    # B. Under monitor air (Y: 426..474, X: 430..738 except stand X: 574..605)
-    # Hands end at X=429, stand is at X: 576..603, table starts at Y=475!
-    stand_x = (w_idx >= 574) & (w_idx <= 605)
-    under_mon_air = (combined_mask == 0) & (h_idx >= 426) & (h_idx < 475) & (w_idx >= 430) & (w_idx <= 738) & ~stand_x
-    silhouette[under_mon_air] = 0
-
-    # C. Under desk air (Y >= 560)
-    # Table ends at Y=558. Everything below Y=560 with combined_mask == 0 is open air!
-    under_desk_air = (combined_mask == 0) & (h_idx >= 560)
-    silhouette[under_desk_air] = 0
-    
-    # Create white-background frames
-    white_frames = []
-    for bgr in frames_bgr:
-        out_bgr = np.full_like(bgr, 255) # pure white
-        out_bgr[silhouette > 0] = bgr[silhouette > 0] # preserve all internal details
-        rgb_out = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2RGB)
-        white_frames.append(Image.fromarray(rgb_out))
-        
-    # Save as 5-frame animated GIF
+    # 2. Light Mode: 5-frame pixel-art animated GIF with #ffffff background
+    light_gif_bytes = recolor_gif_background(dark_gif_bytes, DARK_BG, LIGHT_BG)
     light_gif_path = os.path.join(script_dir, "coding_sticker_light.gif")
-    white_frames[0].save(
-        light_gif_path,
-        save_all=True,
-        append_images=white_frames[1:],
-        duration=orig_gif.info.get("duration", 90),
-        loop=0
-    )
-    
-    with open(light_gif_path, "rb") as f:
-        light_gif_bytes = f.read()
+    with open(light_gif_path, "wb") as f:
+        f.write(light_gif_bytes)
+
     light_b64 = base64.b64encode(light_gif_bytes).decode("utf-8")
     light_data_uri = f"data:image/gif;base64,{light_b64}"
-    
+
     print(f"Generated light animated GIF: {light_gif_path} ({len(light_gif_bytes)/1024:.1f} KB)")
-    
+
     # --- DARK MODE SVG ---
     dark_svg = f"""<?xml version='1.0' encoding='UTF-8'?>
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" font-family="ConsolasFallback,Consolas,monospace" width="985px" height="530px" font-size="14.5px">
@@ -109,8 +108,8 @@ text, tspan {{white-space: pre;}}
 </style>
 <rect width="985px" height="530px" fill="#161b22" rx="15"/>
 
-<!-- Animated ASCII Coding GIF Sticker on Left Side -->
-<image href="{dark_data_uri}" xlink:href="{dark_data_uri}" x="15" y="60" width="390" height="390" preserveAspectRatio="xMidYMid meet" />
+<!-- Animated Pixel-Art Coding GIF Sticker on Left Side -->
+<image href="{dark_data_uri}" xlink:href="{dark_data_uri}" x="25" y="82" width="390" height="390" preserveAspectRatio="xMidYMid meet" />
 
 <!-- Terminal Profile Details on Right Side -->
 <text x="415" y="35" fill="#c9d1d9">
@@ -139,7 +138,7 @@ text, tspan {{white-space: pre;}}
 """
 
     # --- LIGHT MODE SVG ---
-    # Pure white card background. Animated character with NO black box, NO dark rect.
+    # Pure white card background. Animated pixel-art character with NO black box.
     light_svg = f"""<?xml version='1.0' encoding='UTF-8'?>
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" font-family="ConsolasFallback,Consolas,monospace" width="985px" height="530px" font-size="14.5px">
 <style>
@@ -162,8 +161,8 @@ text, tspan {{white-space: pre;}}
 <!-- Light Mode Card Background with subtle GitHub border -->
 <rect width="985px" height="530px" fill="#ffffff" stroke="#d0d7de" stroke-width="2" rx="15"/>
 
-<!-- Animated Coding Character (Seamless on white, NO black box, all internal details intact) -->
-<image href="{light_data_uri}" xlink:href="{light_data_uri}" x="15" y="60" width="390" height="390" preserveAspectRatio="xMidYMid meet" />
+<!-- Animated Pixel-Art Coding Character (Seamless on white) -->
+<image href="{light_data_uri}" xlink:href="{light_data_uri}" x="25" y="82" width="390" height="390" preserveAspectRatio="xMidYMid meet" />
 
 <!-- Terminal Profile Details on Right Side -->
 <text x="415" y="35" fill="#24292f">
@@ -191,32 +190,29 @@ text, tspan {{white-space: pre;}}
 </svg>
 """
 
-    dark_out = os.path.join(script_dir, "profile_card.svg")
-    light_out = os.path.join(script_dir, "profile_card_light.svg")
-    light_v3_out = os.path.join(script_dir, "profile_card_light_v3.svg")
-    light_v4_out = os.path.join(script_dir, "profile_card_light_v4.svg")
-    light_v5_out = os.path.join(script_dir, "profile_card_light_v5.svg")
-    light_v6_out = os.path.join(script_dir, "profile_card_light_v6.svg")
-    light_v7_out = os.path.join(script_dir, "profile_card_light_v7.svg")
-    dark_copy = os.path.join(script_dir, "dark_mode.svg")
-    
-    with open(dark_out, "w", encoding="utf-8") as f:
-        f.write(dark_svg)
-    with open(dark_copy, "w", encoding="utf-8") as f:
-        f.write(dark_svg)
-    with open(light_out, "w", encoding="utf-8") as f:
-        f.write(light_svg)
-    with open(light_v3_out, "w", encoding="utf-8") as f:
-        f.write(light_svg)
-    with open(light_v4_out, "w", encoding="utf-8") as f:
-        f.write(light_svg)
-    with open(light_v5_out, "w", encoding="utf-8") as f:
-        f.write(light_svg)
-    with open(light_v6_out, "w", encoding="utf-8") as f:
-        f.write(light_svg)
-    with open(light_v7_out, "w", encoding="utf-8") as f:
-        f.write(light_svg)
-    print("SVGs successfully generated! profile_card_light.svg, v3..v7 written.")
+    dark_targets = (
+        "profile_card.svg",
+        "profile_card_v2.svg",
+        "dark_mode.svg",
+    )
+    light_targets = (
+        "profile_card_light.svg",
+        "profile_card_light_v3.svg",
+        "profile_card_light_v4.svg",
+        "profile_card_light_v5.svg",
+        "profile_card_light_v6.svg",
+        "profile_card_light_v7.svg",
+        "profile_card_light_v8.svg",
+    )
 
-if __name__ == '__main__':
+    for name in dark_targets:
+        with open(os.path.join(script_dir, name), "w", encoding="utf-8") as f:
+            f.write(dark_svg)
+    for name in light_targets:
+        with open(os.path.join(script_dir, name), "w", encoding="utf-8") as f:
+            f.write(light_svg)
+    print("SVGs successfully generated! profile_card_v2.svg and profile_card_light_v8.svg written.")
+
+
+if __name__ == "__main__":
     build_svg_cards()
